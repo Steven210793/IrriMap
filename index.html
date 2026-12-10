@@ -177,6 +177,8 @@ textarea.ctl{min-height:84px;resize:vertical;line-height:1.4}
 .simbar div{flex:1;min-width:0;font-size:14px;line-height:1.3}
 .simbar b{display:block;font-family:var(--f-head);font-size:16px;letter-spacing:.02em}
 .simbar button{flex:none;min-height:44px;border-radius:10px;border:0;background:var(--ink);color:var(--bg);font-weight:600;padding:0 12px}
+.simbar.guide{top:calc(env(safe-area-inset-top,0px) + 60px);bottom:auto;border-color:#a855f7}
+.simbar.guide button{background:var(--ink);color:var(--bg)}
 .simbar.calib{border-color:#8b5cf6}
 .simbar.calib button{background:#8b5cf6}
 .simbar.calib #calib-exit{background:none;color:var(--ink);padding:0 10px;font-size:18px}
@@ -215,6 +217,7 @@ textarea.ctl{min-height:84px;resize:vertical;line-height:1.4}
       <div class="hint" id="hint">Zoome pour voir les numéros · touche un arroseur ou une vanne · appui long pour le déplacer</div>
       <div class="dragchip" id="dragchip" hidden>Glisse puis relâche</div>
       <div class="simbar" id="simbar" hidden><div id="simtxt"></div><button id="simreset">Tout rouvrir</button></div>
+      <div class="simbar guide" id="guidebar" hidden><div><b id="guide-name"></b><span id="guide-status" role="status"></span></div><button id="guide-exit" type="button">Arrêter</button></div>
       <div class="simbar calib" id="calibbar" hidden><div id="calibtxt"></div><button id="calib-capture">Capturer</button><button id="calib-exit" aria-label="Quitter le calibrage">✕</button></div>
     </section>
     <section class="view" id="v-holes" hidden></section>
@@ -436,18 +439,78 @@ function pxToLL(x,y){ const {A,B}=curGeo(); return [A[0]*x+A[1]*y+A[2], B[0]*x+B
 function llToPx(lat,lon){ const {A,B}=curGeo(); const det=A[0]*B[1]-A[1]*B[0];
   const dl=lat-A[2], dg=lon-B[2];
   const x=( B[1]*dl - A[1]*dg)/det, y=(-B[0]*dl + A[0]*dg)/det; return [x,y]; }
-let geoActive=false, geoWatchId=null, userPx=null, userAccPx=0, geoFirstFix=true;
-function geoStop(){ geoActive=false; if(geoWatchId!==null) navigator.geolocation.clearWatch(geoWatchId); geoWatchId=null; userPx=null;
+let geoActive=false, geoWatchId=null, userPx=null, userAccPx=0, geoFirstFix=true, geoSession=0;
+let guide=null, lastGps=null;
+function guideEligible(it){ return it.kind==="s" || (it.kind==="v" && !isClapet(it)); }
+function guideRender(){
+  const bar=document.getElementById("guidebar");
+  bar.hidden=!guide;
+  if(!guide) return;
+  document.getElementById("guide-name").textContent="Cible : "+guide.name;
+  let label="Recherche de ta position…";
+  if(lastGps){
+    const meters=guideDistance(guide.gp.lat,guide.gp.lon,lastGps.latitude,lastGps.longitude);
+    label="À vol d’oiseau : "+Math.round(meters)+" m";
+    if(Number.isFinite(lastGps.accuracy)) label+=" · GPS ±"+Math.ceil(lastGps.accuracy)+" m";
+  }
+  const status=document.getElementById("guide-status");
+  if(status.textContent!==label) status.textContent=label;
+}
+function guideDistance(aLat,aLon,bLat,bLon){
+  const rad=Math.PI/180, s=Math.sin((bLat-aLat)*rad/2), t=Math.sin((bLon-aLon)*rad/2);
+  const a=Math.min(1,Math.max(0,s*s+Math.cos(aLat*rad)*Math.cos(bLat*rad)*t*t));
+  return 12742000*Math.asin(Math.sqrt(a));
+}
+function guideFocus(fitUser){
+  if(!guide) return;
+  map.invalidateSize();
+  const [x,y]=llToPx(guide.gp.lat,guide.gp.lon);
+  if(fitUser && userPx && Math.hypot(x-userPx.x,y-userPx.y)>1){
+    map.fitBounds(L.latLngBounds([LL(x,y),LL(userPx.x,userPx.y)]),
+      {maxZoom:1.75,paddingTopLeft:[32,140],paddingBottomRight:[32,48],animate:false});
+  }else{
+    map.setView(LL(x,y),Math.max(map.getZoom(),1.25),{animate:false});
+  }
+}
+function guideStart(it){
+  if(!guideEligible(it)) return;
+  const gp=gpsCapture(it);
+  if(!gp) return;
+  if(!navigator.geolocation){ toast("Géolocalisation non disponible"); return; }
+  const ownsWatch=guide?guide.ownsWatch:!geoActive;
+  guide={name:get(it,"name"),gp,ownsWatch,fitPending:!userPx};
+  closeSheet(); selected=null; switchTab("map"); guideRender(); guideFocus(!!userPx);
+  if(!geoActive) geoStart();
+  redraw();
+}
+function guideStop(){
+  if(!guide) return;
+  const ownsWatch=guide.ownsWatch;
+  guide=null; guideRender();
+  if(ownsWatch && !calibMode) geoStop(); else redraw();
+}
+function geoStop(){ geoActive=false; geoSession++; if(geoWatchId!==null) navigator.geolocation.clearWatch(geoWatchId);
+  geoWatchId=null; userPx=null; lastGps=null; guide=null; guideRender();
   document.getElementById("zgeo").classList.remove("on"); redraw(); }
 function geoStart(){
   if(!navigator.geolocation){ toast("Géolocalisation non disponible"); return; }
   geoActive=true; geoFirstFix=true; document.getElementById("zgeo").classList.add("on");
+  const session=++geoSession;
   geoWatchId=navigator.geolocation.watchPosition(pos=>{
+    if(!geoActive || session!==geoSession) return;
+    lastGps=pos.coords;
     const[x,y]=llToPx(pos.coords.latitude,pos.coords.longitude);
     userPx={x,y}; userAccPx=(pos.coords.accuracy||15)*sc_m2px();
-    if(geoFirstFix){ geoFirstFix=false; map.flyTo(LL(x,y),Math.max(map.getZoom(),1),{duration:.6}); }
+    if(guide){
+      if(guide.fitPending){ guide.fitPending=false; guideFocus(true); }
+      guideRender();
+    }else if(geoFirstFix) map.flyTo(LL(x,y),Math.max(map.getZoom(),1),{duration:.6});
+    geoFirstFix=false;
     redraw();
-  }, err=>{ toast(err.code===1?"Autorise la localisation pour te situer":"Position indisponible"); geoStop(); },
+  }, err=>{
+    if(!geoActive || session!==geoSession) return;
+    toast(err.code===1?"Autorise la localisation pour te situer":"Position indisponible"); geoStop();
+  },
   {enableHighAccuracy:true,maximumAge:4000,timeout:12000});
 }
 function geoCaptureFor(it){
@@ -465,8 +528,9 @@ function geoCaptureFor(it){
   {enableHighAccuracy:true,maximumAge:0,timeout:12000});
 }
 function sc_m2px(){ // meters -> plan px, using local scale near map center
-  const c=map.getCenter(); const [x,y]=llToPx(c.lat,c.lng);
-  const [la1,lo1]=pxToLL(x+50,y), dl=(la1-c.lat)*111320, dg=(lo1-c.lng)*111320*Math.cos(c.lat*Math.PI/180);
+  const c=map.getCenter(), x=c.lng, y=-c.lat;
+  const [la,lo]=pxToLL(x,y), [la1,lo1]=pxToLL(x+50,y);
+  const dl=(la1-la)*111320, dg=(lo1-lo)*111320*Math.cos(la*Math.PI/180);
   const mPerPx=Math.hypot(dl,dg)/50; return mPerPx>0 ? 1/mPerPx : 0.5;
 }
 
@@ -693,6 +757,22 @@ function drawOverlay(ctx){
   if(selected){ const q=posOf(selected),p=P(q.x,q.y); const rr=Math.max(11,5*sc);
     ctx.lineWidth=3; ctx.strokeStyle="#1d6b45"; ctx.beginPath(); ctx.arc(p.x,p.y,rr,0,Math.PI*2); ctx.stroke();
     ctx.lineWidth=1.5; ctx.strokeStyle="#fff"; ctx.beginPath(); ctx.arc(p.x,p.y,rr+2.5,0,Math.PI*2); ctx.stroke(); }
+  if(guide){
+    const [x,y]=llToPx(guide.gp.lat,guide.gp.lon), p=P(x,y);
+    ctx.save();
+    if(userPx){
+      const u=P(userPx.x,userPx.y);
+      ctx.strokeStyle="#9333ea"; ctx.lineWidth=2; ctx.setLineDash([6,5]);
+      ctx.beginPath(); ctx.moveTo(u.x,u.y); ctx.lineTo(p.x,p.y); ctx.stroke();
+      ctx.setLineDash([]);
+    }
+    ctx.lineWidth=4; ctx.strokeStyle="#fff"; ctx.fillStyle="#9333ea";
+    ctx.beginPath(); ctx.arc(p.x,p.y,13,0,Math.PI*2); ctx.fill(); ctx.stroke();
+    ctx.strokeStyle="#fff"; ctx.lineWidth=2;
+    ctx.beginPath(); ctx.moveTo(p.x-6,p.y); ctx.lineTo(p.x+6,p.y);
+    ctx.moveTo(p.x,p.y-6); ctx.lineTo(p.x,p.y+6); ctx.stroke();
+    ctx.restore();
+  }
   if(geoActive&&userPx){ const p=P(userPx.x,userPx.y), ar=Math.max(6,userAccPx*sc);
     if(ar>10){ ctx.fillStyle="rgba(31,155,215,.16)"; ctx.beginPath(); ctx.arc(p.x,p.y,ar,0,Math.PI*2); ctx.fill(); }
     ctx.fillStyle="#1f9bd7"; ctx.strokeStyle="#fff"; ctx.lineWidth=2.5;
@@ -827,6 +907,7 @@ document.getElementById("zin").onclick=()=>map.zoomIn(0.75);
 document.getElementById("zout").onclick=()=>map.zoomOut(0.75);
 document.getElementById("zfit").onclick=()=>map.flyToBounds(bounds,{padding:[6,6],duration:.5});
 document.getElementById("zgeo").onclick=()=>geoActive?geoStop():geoStart();
+document.getElementById("guide-exit").onclick=guideStop;
 const hint=document.getElementById("hint");
 map.once("zoomstart",()=>{hint.style.opacity=0;setTimeout(()=>hint.hidden=true,500);});
 setTimeout(()=>{hint.style.opacity=0;setTimeout(()=>hint.hidden=true,500);},7000);
@@ -875,6 +956,7 @@ const tabDefaults={
   vannes:()=>({sub:"vannes",course:null}), operation:()=>({sub:null,hydro:{course:null,hole:null}})
 };
 function switchTab(t){
+  if(t!=="map") guideStop();
   if(t===current && t!=="map"){ if(tabDefaults[t]) state[t]=tabDefaults[t](); render(t); }
   current=t;
   document.querySelectorAll(".tab").forEach(b=>b.setAttribute("aria-selected",b.dataset.tab===t));
@@ -1233,7 +1315,8 @@ function renderSheet(){
       const gp=gpsCapture(it);
       let h=`<button class="ghost" id="sh-geo" style="margin-top:8px"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3"/></svg>${gp?"Recapturer la position GPS précise":"Capturer la position GPS précise"}</button>`;
       if(gp){
-        h+=`<button class="ghost" id="sh-gpsinfo" style="margin-top:8px">${gpsInfoOpen?"Masquer":"Voir"} la position GPS précise</button>`;
+        if(guideEligible(it)) h+='<button class="ghost" id="sh-guide" type="button" style="margin-top:8px">Me guider</button>';
+        h+= `<button class="ghost" id="sh-gpsinfo" style="margin-top:8px">${gpsInfoOpen?"Masquer":"Voir"} la position GPS précise</button>`;
         if(gpsInfoOpen){
           const off=gpsOffsetM(it,gp);
           h+=`<div class="obsline" style="margin-top:8px;align-items:flex-start">📍 ${gp.lat.toFixed(6)}, ${gp.lon.toFixed(6)} · capturé le ${fmtD(gp.capturedAt)} · écart ≈ ${off.toFixed(1)} m avec la position sur le plan</div>`;
@@ -1245,6 +1328,7 @@ function renderSheet(){
   $("sh-x").onclick=closeSheet;
   $("sh-map").onclick=()=>{ const x=open; closeSheet(); showOnMap(x); };
   const shg=$("sh-geo"); if(shg) shg.onclick=()=>geoCaptureFor(it);
+  const shGuide=$("sh-guide"); if(shGuide) shGuide.onclick=()=>guideStart(it);
   const sgi=$("sh-gpsinfo"); if(sgi) sgi.onclick=()=>{ gpsInfoOpen=!gpsInfoOpen; renderSheet(); };
   const nm=$("f-name"), sn=$("s-name");
   if(nm&&sn){
